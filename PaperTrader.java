@@ -20,6 +20,7 @@ public class PaperTrader {
     static final int MAX_POSITIONS = 7, TREND = 200, MOMENTUM = 126;
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     static String INDEX = "^NSEI";
+    static List<String> APPROVED; // null = no fundamental filter (backtest, demo)
     static final String US_DEFAULTS = "AAPL,MSFT,NVDA,AMZN,GOOGL,META,AVGO,TSLA,BRK-B,LLY,JPM,V,MA,UNH,XOM,"
         + "COST,WMT,PG,JNJ,HD,ABBV,NFLX,BAC,KO,CRM,ORCL,AMD,PEP,CVX,MRK";
     // Starter list. Put one symbol per line in universe.txt to override (e.g. Nifty 100).
@@ -90,6 +91,11 @@ public class PaperTrader {
         for (String s : book.held.keySet())
             if (!data.containsKey(s)) throw new IllegalStateException("No data for holding " + s);
         adjustForSplits(book, data);
+        // Live runs buy only names that passed the fundamental review.
+        if (mode.equals("run") && Files.exists(Path.of(DIR + "approved.txt"))) {
+            APPROVED = read(DIR + "approved.txt").stream().map(String::trim).toList();
+            book.buys.retainAll(APPROVED);
+        }
 
         List<LocalDate> days = new ArrayList<>(index.keySet());
         List<LocalDate> todo = days.stream().skip(TREND)
@@ -309,7 +315,7 @@ public class PaperTrader {
             double momentum = today.close() / history.get(history.size() - 1 - MOMENTUM).close() - 1;
             if (p != null) {
                 if (today.close() < p.entry * (1 - STOP) || today.close() < sma * 0.98) b.sells.add(s);
-            } else if (today.close() > sma && momentum > 0) {
+            } else if (today.close() > sma && momentum > 0 && (APPROVED == null || APPROVED.contains(s))) {
                 candidates.add(new Candidate(s, momentum));
             }
         });
