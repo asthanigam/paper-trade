@@ -1,15 +1,25 @@
 name: paper-trade
 on:
   schedule:
-    - cron: "30 12 * * 1-5"   # 6 pm IST, weekdays
+    - cron: "0 4-9 * * 1-5"    # 9:30 to 14:30 IST
+    - cron: "45 9 * * 1-5"     # 15:15 IST
+    - cron: "30 12 * * 1-5"    # 18:00 IST, picks new buys
   workflow_dispatch:
 permissions:
   contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: paper-trade
 jobs:
   trade:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -23,5 +33,9 @@ jobs:
           git config user.name bot
           git config user.email bot@users.noreply.github.com
           git add state.txt trades.csv history.csv REPORT.md
-          git diff --cached --quiet || git commit -m "daily run"
+          git diff --cached --quiet || git commit -m "trade run"
           git push
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4

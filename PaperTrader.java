@@ -22,10 +22,11 @@ public class PaperTrader {
         + "M&M,HCLTECH,WIPRO,ADANIPORTS,COALINDIA,ONGC,TATASTEEL,JSWSTEEL,NESTLEIND,BAJAJ-AUTO";
 
     record Bar(double open, double close) {}
-    static class Position { int qty; double cost, entry, lastClose; }
+    static class Position { int qty; double cost, entry, lastClose; LocalDate bought; }
     static class Book {
         double cash = CAPITAL, realised = 0, benchStart = 0;
         LocalDate last;
+        Map<String, LocalDate> stopped = new HashMap<>();
         List<String> trades = new ArrayList<>(), history = new ArrayList<>();
         Map<String, Position> held = new TreeMap<>();
         Set<String> sells = new TreeSet<>(), buys = new LinkedHashSet<>();
@@ -53,6 +54,14 @@ public class PaperTrader {
                 System.err.println("skip " + s + ": " + e.getMessage());
             }
         }
+        // Before 4 pm, today's bar is unfinished: keep it apart from completed days.
+        ZonedDateTime now = ZonedDateTime.now(IST);
+        LocalDate today = now.toLocalDate();
+        Map<String, NavigableMap<LocalDate, Bar>> live = new HashMap<>();
+        if (now.getHour() < 16) data.forEach((s, series) -> {
+            Bar bar = series.remove(today);
+            if (bar != null) live.put(s, new TreeMap<>(Map.of(today, bar)));
+        });
         var index = data.get(INDEX);
         if (index == null || index.isEmpty()) throw new IllegalStateException("No index data, aborting");
         // A missing holding would silently freeze its stop-loss, so fail loudly.
@@ -80,6 +89,15 @@ public class PaperTrader {
             save(state, book);
             append("trades.csv", book.trades);
             append("history.csv", book.history);
+            if (live.containsKey(INDEX)) {
+                int before = book.trades.size();
+                intraday(book, live, today);
+                save(state, book);
+                append("trades.csv", book.trades.subList(before, book.trades.size()));
+                // Show live prices in the report only; state keeps completed closes for split checks.
+                book.held.forEach((s, p) -> { if (live.containsKey(s)) p.lastClose = live.get(s).get(today).close(); });
+                System.out.println("LIVE (may be delayed) " + now.toLocalTime().withSecond(0).withNano(0));
+            }
         }
         if (book.last == null) throw new IllegalStateException("Not enough history");
 
@@ -97,7 +115,19 @@ public class PaperTrader {
         book.held.forEach((s, p) -> System.out.printf("HOLD %-12s qty %d entry %.2f last %.2f%n", s, p.qty, p.entry, p.lastClose));
         book.sells.forEach(s -> System.out.println("SELL next open: " + s));
         book.buys.forEach(s -> System.out.println("BUY  next open: " + s));
+        if (mode.equals("run")) publish(book);
         return book;
+    }
+
+    /** Static dashboard for GitHub Pages. */
+    static void publish(Book b) throws IOException {
+        b.trades = read("trades.csv");
+        b.history = read("history.csv");
+        String updated = ZonedDateTime.now(IST).format(java.time.format.DateTimeFormatter.ofPattern("d MMM, HH:mm"));
+        String html = page(b, false, "").replaceAll("<form method=post>.*</form>", "")
+            + "<p><small>Updated " + updated + " IST. Prices may be delayed. Simulation only.</small></p>";
+        Files.createDirectories(Path.of("site"));
+        Files.writeString(Path.of("site/index.html"), html);
     }
 
     static void append(String file, List<String> lines) throws IOException {
@@ -179,29 +209,56 @@ public class PaperTrader {
 
     /** One trading day: fill yesterday's orders at today's open, then decide at today's close. */
     static void step(Book b, Map<String, NavigableMap<LocalDate, Bar>> data, LocalDate day, boolean log) {
+        fill(b, data, day, log);
+        decide(b, data, day);
+    }
+
+    /** Market hours: fill queued orders, then apply the stop-loss to the latest price. */
+    static void intraday(Book b, Map<String, NavigableMap<LocalDate, Bar>> live, LocalDate day) {
+        fill(b, live, day, true);
+        for (String s : new ArrayList<>(b.held.keySet())) {
+            Position p = b.held.get(s);
+            if (!live.containsKey(s) || day.equals(p.bought)) continue; // delivery only
+            double price = live.get(s).get(day).close();
+            if (price < p.entry * (1 - STOP)) {
+                sell(b, s, price, day, true);
+                b.stopped.put(s, day);
+                b.sells.remove(s);
+            }
+        }
+    }
+
+    static void sell(Book b, String s, double price, LocalDate day, boolean log) {
+        Position p = b.held.remove(s);
+        double value = p.qty * price * (1 - SLIPPAGE);
+        double proceeds = value - charges(value, false);
+        b.cash += proceeds;
+        b.realised += proceeds - p.cost;
+        String sold = String.format("%s SOLD %s x%d, P&L ₹%.0f", day, s, p.qty, proceeds - p.cost);
+        b.trades.add(sold);
+        if (log) System.out.println(sold);
+    }
+
+    static void fill(Book b, Map<String, NavigableMap<LocalDate, Bar>> data, LocalDate day, boolean log) {
         for (var it = b.sells.iterator(); it.hasNext(); ) {
             String s = it.next();
-            Bar bar = data.get(s).get(day);
+            var series = data.get(s);
+            Bar bar = series == null ? null : series.get(day);
             if (bar == null) continue; // stays pending
-            Position p = b.held.remove(s);
-            double value = p.qty * bar.open() * (1 - SLIPPAGE);
-            double proceeds = value - charges(value, false);
-            b.cash += proceeds;
-            b.realised += proceeds - p.cost;
-            String sold = String.format("%s SOLD %s x%d, P&L ₹%.0f", day, s, p.qty, proceeds - p.cost);
-            b.trades.add(sold);
-            if (log) System.out.println(sold);
+            sell(b, s, bar.open(), day, log);
             it.remove();
         }
         double budget = equity(b) * MAX_WEIGHT;
         for (String s : b.buys) {
-            Bar bar = data.get(s).get(day);
+            var series = data.get(s);
+            Bar bar = series == null ? null : series.get(day);
             if (bar == null || b.held.size() >= MAX_POSITIONS) continue;
             double price = bar.open() * (1 + SLIPPAGE);
             int qty = (int) (Math.min(budget, b.cash * 0.998) / price);
             if (qty == 0) continue;
             Position p = new Position();
             p.qty = qty;
+            p.bought = day;
             p.entry = p.lastClose = price;
             p.cost = qty * price + charges(qty * price, true);
             b.cash -= p.cost;
@@ -211,12 +268,15 @@ public class PaperTrader {
             if (log) System.out.println(bought);
         }
         b.buys.clear(); // unfilled buys expire
+    }
+
+    static void decide(Book b, Map<String, NavigableMap<LocalDate, Bar>> data, LocalDate day) {
 
         record Candidate(String symbol, double momentum) {}
         List<Candidate> candidates = new ArrayList<>();
         data.forEach((s, series) -> {
             Bar today = series.get(day);
-            if (s.equals(INDEX) || today == null) return;
+            if (s.equals(INDEX) || today == null || day.equals(b.stopped.get(s))) return;
             var history = new ArrayList<>(series.headMap(day, true).values());
             Position p = b.held.get(s);
             if (p != null) p.lastClose = today.close();
@@ -255,7 +315,7 @@ public class PaperTrader {
     static void adjustForSplits(Book b, Map<String, NavigableMap<LocalDate, Bar>> data) {
         b.held.forEach((s, p) -> {
             Bar then = data.get(s).get(b.last);
-            if (then == null) return;
+            if (then == null || (p.bought != null && p.bought.isAfter(b.last))) return;
             double ratio = p.lastClose / then.close();
             if (Math.abs(ratio - 1) < 0.15) return;
             p.qty = (int) Math.round(p.qty * ratio);
@@ -275,11 +335,9 @@ public class PaperTrader {
         String json = response.body();
         String[] time = array(json, "timestamp"), open = array(json, "open"), close = array(json, "close");
         var series = new TreeMap<LocalDate, Bar>();
-        ZonedDateTime now = ZonedDateTime.now(IST);
         for (int i = 0; i < time.length; i++) {
             if (open[i].equals("null") || close[i].equals("null")) continue;
             LocalDate date = Instant.ofEpochSecond(Long.parseLong(time[i])).atZone(IST).toLocalDate();
-            if (date.equals(now.toLocalDate()) && now.getHour() < 16) continue; // unfinished bar
             series.put(date, new Bar(Double.parseDouble(open[i]), Double.parseDouble(close[i])));
         }
         return series;
@@ -306,7 +364,8 @@ public class PaperTrader {
     static void save(Path path, Book b) throws IOException {
         var lines = new ArrayList<String>();
         lines.add("BOOK " + b.cash + " " + b.realised + " " + b.benchStart + " " + b.last);
-        b.held.forEach((s, p) -> lines.add("HOLD " + s + " " + p.qty + " " + p.cost + " " + p.entry + " " + p.lastClose));
+        b.held.forEach((s, p) -> lines.add("HOLD " + s + " " + p.qty + " " + p.cost + " " + p.entry + " " + p.lastClose + " " + p.bought));
+        b.stopped.forEach((s, d) -> lines.add("STOP " + s + " " + d));
         b.sells.forEach(s -> lines.add("SELL " + s));
         b.buys.forEach(s -> lines.add("BUY " + s));
         Path tmp = Path.of(path + ".tmp");
@@ -331,8 +390,10 @@ public class PaperTrader {
                     p.cost = Double.parseDouble(f[3]);
                     p.entry = Double.parseDouble(f[4]);
                     p.lastClose = Double.parseDouble(f[5]);
+                    if (f.length > 6 && !f[6].equals("null")) p.bought = LocalDate.parse(f[6]);
                     b.held.put(f[1], p);
                 }
+                case "STOP" -> b.stopped.put(f[1], LocalDate.parse(f[2]));
                 case "SELL" -> b.sells.add(f[1]);
                 case "BUY" -> b.buys.add(f[1]);
                 default -> throw new IOException("Bad state line: " + line);
