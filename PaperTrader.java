@@ -12,17 +12,23 @@ import java.util.regex.*;
 
 /** Delivery-only paper trader. Usage: java PaperTrader.java [run|backtest|demo|ui|ui demo] */
 public class PaperTrader {
-    static final double CAPITAL = 100_000, MAX_WEIGHT = 0.14, STOP = 0.10, SLIPPAGE = 0.001;
+    static double CAPITAL = 1_000_000;
+    static boolean US = false;
+    static String CUR = "₹", DIR = "";
+    static ZoneId ZONE = ZoneId.of("Asia/Kolkata");
+    static final double MAX_WEIGHT = 0.14, STOP = 0.10, SLIPPAGE = 0.001;
     static final int MAX_POSITIONS = 7, TREND = 200, MOMENTUM = 126;
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
-    static final String INDEX = "^NSEI";
+    static String INDEX = "^NSEI";
+    static final String US_DEFAULTS = "AAPL,MSFT,NVDA,AMZN,GOOGL,META,AVGO,TSLA,BRK-B,LLY,JPM,V,MA,UNH,XOM,"
+        + "COST,WMT,PG,JNJ,HD,ABBV,NFLX,BAC,KO,CRM,ORCL,AMD,PEP,CVX,MRK";
     // Starter list. Put one symbol per line in universe.txt to override (e.g. Nifty 100).
     static final String DEFAULTS = "RELIANCE,HDFCBANK,ICICIBANK,INFY,TCS,BHARTIARTL,ITC,LT,SBIN,AXISBANK,"
         + "KOTAKBANK,HINDUNILVR,BAJFINANCE,MARUTI,SUNPHARMA,TITAN,ASIANPAINT,NTPC,POWERGRID,ULTRACEMCO,"
         + "M&M,HCLTECH,WIPRO,ADANIPORTS,COALINDIA,ONGC,TATASTEEL,JSWSTEEL,NESTLEIND,BAJAJ-AUTO";
 
     record Bar(double open, double close) {}
-    static class Position { int qty; double cost, entry, lastClose; LocalDate bought; }
+    static class Position { double qty; double cost, entry, lastClose; LocalDate bought; }
     static class Book {
         double cash = CAPITAL, realised = 0, benchStart = 0;
         LocalDate last;
@@ -34,12 +40,26 @@ public class PaperTrader {
 
     public static void main(String[] args) throws Exception {
         String mode = args.length > 0 ? args[0] : "run";
+        if (args.length > 1 && args[1].equals("us")) {
+            US = true; CAPITAL = 10_000; CUR = "$"; DIR = "us/"; INDEX = "^GSPC";
+            ZONE = ZoneId.of("America/New_York");
+            Files.createDirectories(Path.of(DIR));
+        }
         if (mode.equals("ui")) serve(args.length > 1);
         else simulate(mode);
     }
 
     static Book simulate(String mode) throws Exception {
-        List<String> symbols = Files.exists(Path.of("universe.txt"))
+        // The US experiment lasts one month, then freezes; the dashboard stays up.
+        List<String> past = read(DIR + "history.csv");
+        if (US && mode.equals("run") && !past.isEmpty() && LocalDate.parse(past.get(0).split(",")[0])
+                .plusMonths(1).isBefore(LocalDate.now(ZONE))) {
+            Book done = load(Path.of(DIR + "state.txt"));
+            publish(done);
+            System.out.printf("Month complete. Final equity $%.2f%n", equity(done));
+            return done;
+        }
+        List<String> symbols = US ? List.of(US_DEFAULTS.split(",")) : Files.exists(Path.of("universe.txt"))
             ? Files.readAllLines(Path.of("universe.txt")).stream().map(String::trim).filter(s -> !s.isEmpty()).toList()
             : List.of(DEFAULTS.split(","));
 
@@ -55,7 +75,7 @@ public class PaperTrader {
             }
         }
         // Before 4 pm, today's bar is unfinished: keep it apart from completed days.
-        ZonedDateTime now = ZonedDateTime.now(IST);
+        ZonedDateTime now = ZonedDateTime.now(ZONE);
         LocalDate today = now.toLocalDate();
         Map<String, NavigableMap<LocalDate, Bar>> live = new HashMap<>();
         if (now.getHour() < 16) data.forEach((s, series) -> {
@@ -65,7 +85,7 @@ public class PaperTrader {
         var index = data.get(INDEX);
         if (index == null || index.isEmpty()) throw new IllegalStateException("No index data, aborting");
         // A missing holding would silently freeze its stop-loss, so fail loudly.
-        Path state = Path.of("state.txt");
+        Path state = Path.of(DIR + "state.txt");
         Book book = mode.equals("run") && Files.exists(state) ? load(state) : new Book();
         for (String s : book.held.keySet())
             if (!data.containsKey(s)) throw new IllegalStateException("No data for holding " + s);
@@ -81,19 +101,19 @@ public class PaperTrader {
         for (LocalDate day : todo) {
             step(book, data, day, mode.equals("run"));
             double equity = equity(book);
-            book.history.add(day + "," + Math.round(equity));
+            book.history.add(day + "," + String.format(Locale.ROOT, "%.2f", equity));
             peak = Math.max(peak, equity);
             maxDrawdown = Math.max(maxDrawdown, 1 - equity / peak);
         }
         if (mode.equals("run")) {
             save(state, book);
-            append("trades.csv", book.trades);
-            append("history.csv", book.history);
+            append(DIR + "trades.csv", book.trades);
+            append(DIR + "history.csv", book.history);
             if (live.containsKey(INDEX)) {
                 int before = book.trades.size();
                 intraday(book, live, today);
                 save(state, book);
-                append("trades.csv", book.trades.subList(before, book.trades.size()));
+                append(DIR + "trades.csv", book.trades.subList(before, book.trades.size()));
                 // Show live prices in the report only; state keeps completed closes for split checks.
                 book.held.forEach((s, p) -> { if (live.containsKey(s)) p.lastClose = live.get(s).get(today).close(); });
                 System.out.println("LIVE (may be delayed) " + now.toLocalTime().withSecond(0).withNano(0));
@@ -102,17 +122,17 @@ public class PaperTrader {
         if (book.last == null) throw new IllegalStateException("Not enough history");
 
         double equity = equity(book);
-        System.out.printf("%n%s | equity ₹%.0f | cash ₹%.0f | return %.2f%%%n",
+        System.out.printf(("%n%s | equity ₹%.2f | cash ₹%.2f | return %.2f%%%n").replace("₹", CUR),
             book.last, equity, book.cash, (equity / CAPITAL - 1) * 100);
-        System.out.printf("Nifty 50 over same period: %.2f%%%n",
+        System.out.printf("Benchmark (Nifty 50 / S&P 500) over same period: %.2f%%%n",
             (index.floorEntry(book.last).getValue().close() / book.benchStart - 1) * 100);
-        System.out.printf("Rough STCG tax on realised gains: ₹%.0f%n", Math.max(0, book.realised) * 0.20);
+        System.out.printf(("Rough STCG tax on realised gains: ₹%.2f%n").replace("₹", CUR), Math.max(0, book.realised) * 0.20);
         if (!mode.equals("run") && !todo.isEmpty()) {
             double years = (book.last.toEpochDay() - todo.get(0).toEpochDay()) / 365.25;
             System.out.printf("CAGR %.2f%% | max drawdown %.1f%%%n",
                 (Math.pow(equity / CAPITAL, 1 / years) - 1) * 100, maxDrawdown * 100);
         }
-        book.held.forEach((s, p) -> System.out.printf("HOLD %-12s qty %d entry %.2f last %.2f%n", s, p.qty, p.entry, p.lastClose));
+        book.held.forEach((s, p) -> System.out.printf("HOLD %-12s qty %s entry %.2f last %.2f%n", s, num(p.qty), p.entry, p.lastClose));
         book.sells.forEach(s -> System.out.println("SELL next open: " + s));
         book.buys.forEach(s -> System.out.println("BUY  next open: " + s));
         if (mode.equals("run")) publish(book);
@@ -121,13 +141,14 @@ public class PaperTrader {
 
     /** Static dashboard for GitHub Pages. */
     static void publish(Book b) throws IOException {
-        b.trades = read("trades.csv");
-        b.history = read("history.csv");
+        b.trades = read(DIR + "trades.csv");
+        b.history = read(DIR + "history.csv");
         String updated = ZonedDateTime.now(IST).format(java.time.format.DateTimeFormatter.ofPattern("d MMM, HH:mm"));
         String html = page(b, false, "").replaceAll("<form method=post>.*</form>", "")
-            + "<p><small>Updated " + updated + " IST. Prices may be delayed. Simulation only.</small></p>";
-        Files.createDirectories(Path.of("site"));
-        Files.writeString(Path.of("site/index.html"), html);
+            + "<p><small>Updated " + updated + " IST. Prices may be delayed. Simulation only.</small></p>"
+            + (US ? "<a href=../>India dashboard</a>" : "<a href=us/>US dashboard</a>");
+        Files.createDirectories(Path.of("site/" + DIR));
+        Files.writeString(Path.of("site/" + DIR + "index.html"), html);
     }
 
     static void append(String file, List<String> lines) throws IOException {
@@ -167,9 +188,9 @@ public class PaperTrader {
         var rows = new StringBuilder();
         b.held.forEach((s, p) -> {
             double now = p.qty * p.lastClose, gain = now - p.cost;
-            rows.append(String.format("<tr><td><b>%s</b><small>%d shares · entry ₹%.2f</small></td>"
-                + "<td>₹%,.0f<small class=%s>%+,.0f (%+.1f%%)</small></td></tr>",
-                s.replace("&", "&amp;"), p.qty, p.entry, now, gain < 0 ? "dn" : "up", gain, gain / p.cost * 100));
+            rows.append(String.format(("<tr><td><b>%s</b><small>%s shares · entry ₹%.2f</small></td>").replace("₹", CUR)
+                + ("<td>₹%,.2f<small class=%s>%+,.2f (%+.1f%%)</small></td></tr>").replace("₹", CUR),
+                s.replace("&", "&amp;"), num(p.qty), p.entry, now, gain < 0 ? "dn" : "up", gain, gain / p.cost * 100));
         });
         var orders = new StringBuilder();
         b.sells.forEach(s -> orders.append("<li class=dn>SELL " + s.replace("&", "&amp;")));
@@ -194,14 +215,15 @@ public class PaperTrader {
             button{width:100%%;padding:14px;border:0;border-radius:10px;background:#4f6bed;color:#fff;font-size:16px}
             </style>
             <h2>PaisaLab · paper money%s</h2><p class=dn>%s</p>
-            <section><small>Current value</small><h1>₹%,.0f</h1>
-            <div class=%s>%+,.0f (%+.2f%%) total</div><small>Cash ₹%,.0f · As of %s</small>
+            <section><small>Current value</small><h1>₹%,.2f</h1>
+            <div class=%s>%+,.2f (%+.2f%%) total</div><small>Cash ₹%,.2f · As of %s</small>
             <svg viewBox="0 0 300 100" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" stroke-width="2" points="%s"/></svg></section>
             <section><h3>Holdings (%d)</h3><table>%s</table></section>
             <section><h3>Next open</h3><ul>%s</ul></section>
             <section><h3>Recent trades</h3><ul>%s</ul></section>
             %s
-            """.formatted(demo ? " · FAKE PRICES" : "", message.replace("<", "&lt;"), value, pnl < 0 ? "dn" : "up",
+            """.replace("₹", CUR).replace("paper money", US ? "US paper money" : "paper money")
+            .formatted(demo ? " · FAKE PRICES" : "", message.replace("<", "&lt;"), value, pnl < 0 ? "dn" : "up",
                 pnl, pnl / CAPITAL * 100, b.cash, b.last == null ? "not run yet" : b.last, points,
                 b.held.size(), rows, orders, trades,
                 demo ? "" : "<form method=post><button>Run today’s check</button></form>");
@@ -234,7 +256,7 @@ public class PaperTrader {
         double proceeds = value - charges(value, false);
         b.cash += proceeds;
         b.realised += proceeds - p.cost;
-        String sold = String.format("%s SOLD %s x%d, P&L ₹%.0f", day, s, p.qty, proceeds - p.cost);
+        String sold = String.format(("%s SOLD %s x%s, P&L ₹%.2f").replace("₹", CUR), day, s, num(p.qty), proceeds - p.cost);
         b.trades.add(sold);
         if (log) System.out.println(sold);
     }
@@ -254,7 +276,8 @@ public class PaperTrader {
             Bar bar = series == null ? null : series.get(day);
             if (bar == null || b.held.size() >= MAX_POSITIONS) continue;
             double price = bar.open() * (1 + SLIPPAGE);
-            int qty = (int) (Math.min(budget, b.cash * 0.998) / price);
+            double step = US ? 10_000 : 1;
+            double qty = Math.floor(Math.min(budget, b.cash * 0.998) / price * step) / step;
             if (qty == 0) continue;
             Position p = new Position();
             p.qty = qty;
@@ -263,7 +286,7 @@ public class PaperTrader {
             p.cost = qty * price + charges(qty * price, true);
             b.cash -= p.cost;
             b.held.put(s, p);
-            String bought = String.format("%s BOUGHT %s x%d @ %.2f", day, s, qty, price);
+            String bought = String.format("%s BOUGHT %s x%s @ %.2f", day, s, num(qty), price);
             b.trades.add(bought);
             if (log) System.out.println(bought);
         }
@@ -298,12 +321,17 @@ public class PaperTrader {
         b.last = day;
     }
 
+    static String num(double q) {
+        return java.math.BigDecimal.valueOf(q).stripTrailingZeros().toPlainString();
+    }
+
     static double equity(Book b) {
         return b.cash + b.held.values().stream().mapToDouble(p -> p.qty * p.lastClose).sum();
     }
 
     /** Approximate delivery charges, zero brokerage. Verify against your broker's calculator. */
     static double charges(double value, boolean buy) {
+        if (US) return 0; // zero-commission assumption; FX costs and fees ignored
         double stt = value * 0.001;
         double exchange = value * 0.0000307;
         double sebi = value * 0.000001;
@@ -318,14 +346,14 @@ public class PaperTrader {
             if (then == null || (p.bought != null && p.bought.isAfter(b.last))) return;
             double ratio = p.lastClose / then.close();
             if (Math.abs(ratio - 1) < 0.15) return;
-            p.qty = (int) Math.round(p.qty * ratio);
+            p.qty = US ? p.qty * ratio : Math.round(p.qty * ratio);
             p.entry /= ratio;
             p.lastClose = then.close();
         });
     }
 
     static NavigableMap<LocalDate, Bar> fetch(String symbol) throws IOException, InterruptedException {
-        String ticker = symbol.startsWith("^") ? symbol : symbol + ".NS";
+        String ticker = US || symbol.startsWith("^") ? symbol : symbol + ".NS";
         URI uri = URI.create("https://query1.finance.yahoo.com/v8/finance/chart/"
             + URLEncoder.encode(ticker, StandardCharsets.UTF_8) + "?range=6y&interval=1d");
         var request = HttpRequest.newBuilder(uri).header("User-Agent", "Mozilla/5.0")
@@ -337,7 +365,7 @@ public class PaperTrader {
         var series = new TreeMap<LocalDate, Bar>();
         for (int i = 0; i < time.length; i++) {
             if (open[i].equals("null") || close[i].equals("null")) continue;
-            LocalDate date = Instant.ofEpochSecond(Long.parseLong(time[i])).atZone(IST).toLocalDate();
+            LocalDate date = Instant.ofEpochSecond(Long.parseLong(time[i])).atZone(ZONE).toLocalDate();
             series.put(date, new Bar(Double.parseDouble(open[i]), Double.parseDouble(close[i])));
         }
         return series;
@@ -386,7 +414,7 @@ public class PaperTrader {
                 }
                 case "HOLD" -> {
                     Position p = new Position();
-                    p.qty = Integer.parseInt(f[2]);
+                    p.qty = Double.parseDouble(f[2]);
                     p.cost = Double.parseDouble(f[3]);
                     p.entry = Double.parseDouble(f[4]);
                     p.lastClose = Double.parseDouble(f[5]);
