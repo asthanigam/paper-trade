@@ -16,8 +16,8 @@ public class PaperTrader {
     static boolean US = false;
     static String CUR = "₹", DIR = "";
     static ZoneId ZONE = ZoneId.of("Asia/Kolkata");
-    static final double MAX_WEIGHT = 0.14, STOP = 0.10, SLIPPAGE = 0.001;
-    static final int MAX_POSITIONS = 7, TREND = 200, MOMENTUM = 126;
+    static final double MAX_WEIGHT = 0.08, STOP = 0.10, SLIPPAGE = 0.001;
+    static final int MAX_POSITIONS = 12, TREND = 200, MOMENTUM = 126;
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     static String INDEX = "^NSEI";
     static List<String> APPROVED; // null = no fundamental filter (backtest, demo)
@@ -60,9 +60,9 @@ public class PaperTrader {
             System.out.printf("Month complete. Final equity $%.2f%n", equity(done));
             return done;
         }
-        List<String> symbols = US ? List.of(US_DEFAULTS.split(",")) : Files.exists(Path.of("universe.txt"))
-            ? Files.readAllLines(Path.of("universe.txt")).stream().map(String::trim).filter(s -> !s.isEmpty()).toList()
-            : List.of(DEFAULTS.split(","));
+        List<String> symbols = Files.exists(Path.of(DIR + "universe.txt"))
+            ? Files.readAllLines(Path.of(DIR + "universe.txt")).stream().map(String::trim).filter(s -> !s.isEmpty()).toList()
+            : List.of((US ? US_DEFAULTS : DEFAULTS).split(","));
 
         Map<String, NavigableMap<LocalDate, Bar>> data = new HashMap<>();
         Random rnd = new Random(42);

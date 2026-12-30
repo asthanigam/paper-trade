@@ -1,0 +1,27 @@
+name: screen
+on:
+  schedule:
+    - cron: "0 3 * * 6"   # Saturday 8:30 IST
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: paper-trade
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: java Screen.java && java Screen.java us
+      - run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add approved.txt SCREEN.md us
+          git diff --cached --quiet || git commit -m "weekly screen"
+          git push
