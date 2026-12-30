@@ -145,6 +145,27 @@ public class PaperTrader {
         return book;
     }
 
+    /** Allocation bars and the screened watchlist. */
+    static String extras(Book b) throws IOException {
+        double total = equity(b);
+        var out = new StringBuilder("<section><h3>Allocation</h3>");
+        var parts = new LinkedHashMap<String, Double>();
+        b.held.forEach((s, p) -> parts.put(s, p.qty * p.lastClose));
+        parts.put("Cash", b.cash);
+        parts.forEach((s, v) -> out.append(String.format(Locale.ROOT,
+            "<small>%s · %.1f%%</small><div style='height:8px;border-radius:4px;background:#4f6bed;width:%.1f%%'></div>",
+            s.replace("&", "&amp;"), v / total * 100, v / total * 100)));
+        var rows = read(DIR + "SCREEN.md").stream().filter(l -> l.endsWith("| PASS |")).toList();
+        out.append("</section><section><details><summary>Approved watchlist (").append(rows.size())
+            .append(")</summary><table><tr><td><b>Stock</b></td><td>P/E · ROE% · growth%</td></tr>");
+        for (String row : rows) {
+            String[] c = row.replace("&", "&amp;").split("\\|");
+            out.append("<tr><td>").append(c[1]).append("<small>").append(c[2]).append("</small></td><td>")
+               .append(c[3]).append(" · ").append(c[4]).append(" · ").append(c[5]).append("</td></tr>");
+        }
+        return out.append("</table></details></section>").toString();
+    }
+
     /** Static dashboard for GitHub Pages. */
     static void publish(Book b) throws IOException {
         b.trades = read(DIR + "trades.csv");
@@ -153,6 +174,7 @@ public class PaperTrader {
         String html = page(b, false, "").replaceAll("<form method=post>.*</form>", "")
             + "<p><small>Updated " + updated + " IST. Prices may be delayed. Simulation only.</small></p>"
             + (US ? "<a href=../>India dashboard</a>" : "<a href=us/>US dashboard</a>");
+        html += extras(b);
         Files.createDirectories(Path.of("site/" + DIR));
         Files.writeString(Path.of("site/" + DIR + "index.html"), html);
     }
