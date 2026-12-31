@@ -20,6 +20,8 @@ public class PaperTrader {
     static final int MAX_POSITIONS = 12, TREND = 200, MOMENTUM = 126;
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     static String INDEX = "^NSEI";
+    static final int MAX_PER_SECTOR = 3;
+    static final Map<String, String> SECTORS = new HashMap<>(); // from SCREEN.md
     static List<String> APPROVED; // null = no fundamental filter (backtest, demo)
     static final String US_DEFAULTS = "AAPL,MSFT,NVDA,AMZN,GOOGL,META,AVGO,TSLA,BRK-B,LLY,JPM,V,MA,UNH,XOM,"
         + "COST,WMT,PG,JNJ,HD,ABBV,NFLX,BAC,KO,CRM,ORCL,AMD,PEP,CVX,MRK";
@@ -95,11 +97,19 @@ public class PaperTrader {
         if (mode.equals("run") && Files.exists(Path.of(DIR + "approved.txt"))) {
             APPROVED = read(DIR + "approved.txt").stream().map(String::trim).toList();
             book.buys.retainAll(APPROVED);
+            for (String line : read(DIR + "SCREEN.md")) {
+                String[] c = line.split("\\|");
+                if (c.length > 3 && !c[2].trim().equals("?")) SECTORS.put(c[1].trim(), c[2].trim());
+            }
         }
 
         List<LocalDate> days = new ArrayList<>(index.keySet());
         List<LocalDate> todo = days.stream().skip(TREND)
-            .filter(d -> book.last == null || d.isAfter(book.last)).toList();
+            .filter(d -> book.last == null || d.isAfter(book.last))
+            // Don't consume a recent day until at least 90% of stocks have a price for it.
+            .takeWhile(d -> d.isBefore(today.minusDays(4)) || data.entrySet().stream()
+                .filter(e -> !e.getKey().equals(INDEX) && e.getValue().containsKey(d)).count() >= 0.9 * (data.size() - 1))
+            .toList();
         // A new live book starts today, not in the past.
         if (mode.equals("run") && book.last == null) todo = List.of(days.get(days.size() - 1));
 
@@ -344,13 +354,24 @@ public class PaperTrader {
         int slots = MAX_POSITIONS - b.held.size() + b.sells.size();
         candidates.stream()
             .sorted(Comparator.comparingDouble(Candidate::momentum).reversed().thenComparing(Candidate::symbol))
-            .limit(slots).forEach(c -> b.buys.add(c.symbol()));
+            .forEach(c -> {
+                if (b.buys.size() < slots && sectorRoom(b, c.symbol())) b.buys.add(c.symbol());
+            });
         if (b.benchStart == 0) b.benchStart = data.get(INDEX).get(day).close();
         b.last = day;
     }
 
     static String num(double q) {
         return java.math.BigDecimal.valueOf(q).stripTrailingZeros().toPlainString();
+    }
+
+    static boolean sectorRoom(Book b, String symbol) {
+        String sector = SECTORS.get(symbol);
+        if (sector == null) return true;
+        long count = java.util.stream.Stream.concat(
+                b.held.keySet().stream().filter(s -> !b.sells.contains(s)), b.buys.stream())
+            .filter(s -> sector.equals(SECTORS.get(s))).count();
+        return count < MAX_PER_SECTOR;
     }
 
     static double equity(Book b) {
