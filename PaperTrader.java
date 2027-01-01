@@ -94,14 +94,14 @@ public class PaperTrader {
         for (String s : book.held.keySet())
             if (!data.containsKey(s)) throw new IllegalStateException("No data for holding " + s);
         adjustForSplits(book, data);
-        // Live runs buy only names that passed the fundamental review.
-        if (mode.equals("run") && Files.exists(Path.of(DIR + "approved.txt"))) {
-            APPROVED = read(DIR + "approved.txt").stream().map(String::trim).toList();
-            book.buys.retainAll(APPROVED);
             for (String line : read(DIR + "SCREEN.md")) {
                 String[] c = line.split("\\|");
                 if (c.length > 3 && !c[2].trim().equals("?")) SECTORS.put(c[1].trim(), c[2].trim());
             }
+        // Live runs buy only names that passed the fundamental review.
+        if (mode.equals("run") && Files.exists(Path.of(DIR + "approved.txt"))) {
+            APPROVED = read(DIR + "approved.txt").stream().map(String::trim).toList();
+            book.buys.retainAll(APPROVED);
         }
 
         List<LocalDate> days = new ArrayList<>(index.keySet());

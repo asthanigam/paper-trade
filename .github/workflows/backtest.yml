@@ -1,0 +1,26 @@
+name: backtest
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: paper-trade
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - shell: bash
+        run: |
+          { echo '```'; echo INDIA; java PaperTrader.java backtest; echo US; java PaperTrader.java backtest us; echo '```'; } > BACKTEST.md
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add BACKTEST.md
+          git commit -m backtest
+          git push
