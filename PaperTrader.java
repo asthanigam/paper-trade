@@ -20,7 +20,8 @@ public class PaperTrader {
     static final int MAX_POSITIONS = 12, TREND = 200, MOMENTUM = 126;
     static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     static String INDEX = "^NSEI";
-    static final int MAX_PER_SECTOR = 3;
+    static final int MAX_PER_SECTOR = 3, MAX_SWAPS = 2, MIN_HOLD_DAYS = 7;
+    static final double SWAP_EDGE = 0.15, MIN_ORDER = 0.02;
     static final Map<String, String> SECTORS = new HashMap<>(); // from SCREEN.md
     static List<String> APPROVED; // null = no fundamental filter (backtest, demo)
     static final String US_DEFAULTS = "AAPL,MSFT,NVDA,AMZN,GOOGL,META,AVGO,TSLA,BRK-B,LLY,JPM,V,MA,UNH,XOM,"
@@ -316,7 +317,7 @@ public class PaperTrader {
             double price = bar.open() * (1 + SLIPPAGE);
             double step = US ? 10_000 : 1;
             double qty = Math.floor(Math.min(budget, b.cash * 0.998) / price * step) / step;
-            if (qty == 0) continue;
+            if (qty == 0 || qty * price < equity(b) * MIN_ORDER) continue;
             Position p = new Position();
             p.qty = qty;
             p.bought = day;
@@ -335,6 +336,7 @@ public class PaperTrader {
 
         record Candidate(String symbol, double momentum) {}
         List<Candidate> candidates = new ArrayList<>();
+        Map<String, Double> heldMomentum = new HashMap<>();
         data.forEach((s, series) -> {
             Bar today = series.get(day);
             if (s.equals(INDEX) || today == null || day.equals(b.stopped.get(s))) return;
@@ -346,6 +348,8 @@ public class PaperTrader {
                 .mapToDouble(Bar::close).average().orElseThrow();
             double momentum = today.close() / history.get(history.size() - 1 - MOMENTUM).close() - 1;
             if (p != null) {
+                heldMomentum.put(s, momentum);
+                if (p.qty * p.lastClose < equity(b) * MIN_ORDER / 2) b.sells.add(s); // clear slivers
                 if (today.close() < p.entry * (1 - STOP) || today.close() < sma * 0.98) b.sells.add(s);
             } else if (today.close() > sma && momentum > 0 && (APPROVED == null || APPROVED.contains(s))) {
                 candidates.add(new Candidate(s, momentum));
@@ -357,12 +361,41 @@ public class PaperTrader {
             .forEach(c -> {
                 if (b.buys.size() < slots && sectorRoom(b, c.symbol())) b.buys.add(c.symbol());
             });
+        swap(b, day, heldMomentum, candidates.stream()
+            .sorted(Comparator.comparingDouble(Candidate::momentum).reversed())
+            .map(c -> Map.entry(c.symbol(), c.momentum())).toList());
         if (b.benchStart == 0) b.benchStart = data.get(INDEX).get(day).close();
         b.last = day;
     }
 
     static String num(double q) {
         return java.math.BigDecimal.valueOf(q).stripTrailingZeros().toPlainString();
+    }
+
+    /** When there is no room or cash, replace the weakest holdings with clearly stronger stocks. */
+    static void swap(Book b, LocalDate day, Map<String, Double> held, List<Map.Entry<String, Double>> ranked) {
+        double free = b.cash + b.sells.stream().mapToDouble(s -> b.held.get(s).qty * b.held.get(s).lastClose).sum();
+        if (b.held.size() - b.sells.size() < MAX_POSITIONS && free >= equity(b) * 0.04) return;
+        b.buys.clear();
+        var weakest = new ArrayList<>(held.keySet().stream()
+            .filter(s -> !b.sells.contains(s))
+            .filter(s -> b.held.get(s).bought == null || !b.held.get(s).bought.isAfter(day.minusDays(MIN_HOLD_DAYS)))
+            .sorted(Comparator.comparingDouble((String s) -> held.get(s))).toList());
+        int swaps = 0;
+        for (var candidate : ranked) {
+            if (swaps == MAX_SWAPS) break;
+            for (String old : weakest) {
+                if (candidate.getValue() < held.get(old) + SWAP_EDGE) break;
+                b.sells.add(old);
+                if (sectorRoom(b, candidate.getKey())) {
+                    b.buys.add(candidate.getKey());
+                    weakest.remove(old);
+                    swaps++;
+                    break;
+                }
+                b.sells.remove(old);
+            }
+        }
     }
 
     static boolean sectorRoom(Book b, String symbol) {
