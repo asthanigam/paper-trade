@@ -1,7 +1,7 @@
 ```
 
 2027-01-01 | equity ₹1001496.18 | cash ₹129.62 | return 0.15%
-Benchmark (Nifty 50 / S&P 500) over same period: 0.14%
+Benchmark (Nifty 50 / S&P 500) over same period: 0.00%
 Rough STCG tax on realised gains: ₹0.00
 HOLD BAJFINANCE   qty 128 entry 1091.09 last 1102.00
 HOLD BHARTIARTL   qty 24 entry 1959.86 last 1963.10
